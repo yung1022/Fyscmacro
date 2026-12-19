@@ -4,6 +4,15 @@
 YouTube blocked TV device-OAuth for live-chat send and for the public Data API
 (403/400). Sending requires a logged-in browser Cookie header (works from
 phone with Kiwi Browser DevTools — no desktop required).
+
+Auto-best mode uses the exact 5-hour FNV-1a rotation formula from
+tnstats.dev/pages/grind to pick the highest-value command for the current
+slot, maps it via CHAT_COMMAND_MAP below (or CHAT_COMMAND_MAP_JSON env var),
+and sends it with a "!" prefix.
+
+Designed for GitHub Actions: configure via env vars or CLI flags.
+Pass AUTO_BEST=1, leave COMMAND empty, or set COMMAND=auto / COMMAND=best
+to automatically pick and send the best command for each 5-hour slot.
 """
 
 from __future__ import annotations
@@ -31,6 +40,234 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Mobile Safari/537.36"
 )
+
+# --- TNStats 5-hour rotation predictor ---
+
+GROWTH_ROTATE_MS = 5 * 3600 * 1000  # 5 hours
+
+ROT_SPECIAL = {
+    "christmas",
+    "santa",
+    "reindeer",
+    "snowman",
+    "gift",
+    "elf",
+    "cookies",
+}
+
+CONTENT_COMMANDS: list[tuple[str, str]] = [
+    ("ad", "Ad"),
+    ("album", "Album"),
+    ("banger song", "Banger Song"),
+    ("behind the scenes", "BTS"),
+    ("broadcast", "Broadcast"),
+    ("challenge video", "Challenge"),
+    ("clip", "Clip"),
+    ("community post", "Community Post"),
+    ("compilation video", "Compilation"),
+    ("cooking video", "Cooking"),
+    ("documentary video", "Documentary"),
+    ("flex", "Flex"),
+    ("gaming video", "Gaming"),
+    ("highlight video", "Highlight"),
+    ("insane phonk song", "Insane Phonk"),
+    ("live", "Live"),
+    ("meme", "Meme"),
+    ("moai sigma video", "Moai Sigma"),
+    ("music video", "Music Video"),
+    ("news video", "News"),
+    ("podcast", "Podcast"),
+    ("premiere video", "Premiere"),
+    ("qna video", "Q&A"),
+    ("review video", "Review"),
+    ("short", "Short"),
+    ("sponsor video", "Sponsor"),
+    ("trending video", "Trending"),
+    ("video", "Video"),
+    ("viral", "Viral"),
+    ("vlog", "Vlog"),
+    ("christmas", "Christmas"),
+    ("santa", "Santa"),
+    ("reindeer", "Reindeer"),
+    ("snowman", "Snowman"),
+    ("gift", "Gift"),
+    ("elf", "Elf"),
+    ("cookies", "Cookies"),
+]
+
+# Edit these to match your live chat's exact "!" commands.
+# Set a value to "" or None to skip/exclude that command from auto-selection.
+# You can also override individual entries via the CHAT_COMMAND_MAP_JSON env var.
+CHAT_COMMAND_MAP: dict[str, str] = {
+    "ad": "!ad",
+    "album": "!album",
+    "banger song": "!bangersong",
+    "behind the scenes": "!bts",
+    "broadcast": "!broadcast",
+    "challenge video": "!challenge",
+    "clip": "!clip",
+    "community post": "!communitypost",
+    "compilation video": "!compilation",
+    "cooking video": "!cooking",
+    "documentary video": "!documentary",
+    "flex": "!flex",
+    "gaming video": "!gaming",
+    "highlight video": "!highlight",
+    "insane phonk song": "!insanephonk",
+    "live": "!live",
+    "meme": "!meme",
+    "moai sigma video": "!moaisigma",
+    "music video": "!musicvideo",
+    "news video": "!news",
+    "podcast": "!podcast",
+    "premiere video": "!premiere",
+    "qna video": "!qna",
+    "review video": "!review",
+    "short": "!short",
+    "sponsor video": "!sponsor",
+    "trending video": "!trending",
+    "video": "!video",
+    "viral": "!viral",
+    "vlog": "!vlog",
+    "christmas": "!christmas",
+    "santa": "!santa",
+    "reindeer": "!reindeer",
+    "snowman": "!snowman",
+    "gift": "!gift",
+    "elf": "!elf",
+    "cookies": "!cookies",
+}
+
+TIERS: list[tuple[int, str]] = [
+    (449_000, "perfect"),
+    (440_000, "godly"),
+    (430_000, "insane"),
+    (420_000, "great"),
+    (410_000, "very good"),
+    (400_000, "good"),
+    (380_000, "decent"),
+    (360_000, "bad"),
+    (340_000, "very bad"),
+    (320_000, "sucks"),
+    (300_000, "catastrophic"),
+    (275_000, "disaster"),
+    (0, "hell"),
+]
+
+AUTO_COMMAND_KEYWORDS = {"auto", "best", "!auto", "!best"}
+
+
+def _load_effective_command_map() -> dict[str, str]:
+    merged = dict(CHAT_COMMAND_MAP)
+    raw = os.getenv("CHAT_COMMAND_MAP_JSON", "").strip()
+    if raw:
+        try:
+            overrides = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BotError(f"Invalid CHAT_COMMAND_MAP_JSON: {exc}") from exc
+        if not isinstance(overrides, dict):
+            raise BotError("CHAT_COMMAND_MAP_JSON must be a JSON object")
+        for k, v in overrides.items():
+            merged[str(k).strip().lower()] = "" if v is None else str(v).strip()
+    return merged
+
+
+def get_rating(value: int) -> str:
+    for threshold, label in TIERS:
+        if value >= threshold:
+            return label
+    return "hell"
+
+
+def growth_slot(now_ms: Optional[int] = None) -> int:
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return now_ms // GROWTH_ROTATE_MS
+
+
+def growth_hash(cmd_type: str, slot: int) -> int:
+    """Exact 32-bit FNV-1a hash matching Math.imul(h, 16777619) >>> 0 in JS."""
+    key = f"{cmd_type.lower()}|{slot}"
+    h = 2166136261
+    for ch in key:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def rot_gain(cmd_type: str, slot: int, *, macro_mode: bool = False) -> int:
+    t = cmd_type.lower()
+    frac = (growth_hash(t, slot) % 1001) / 1000.0
+    lo = 150_000 if t in ROT_SPECIAL else 5_000
+    hi = 450_000 if t in ROT_SPECIAL else 365_000
+    raw = round((lo + (hi - lo) * frac) / 100.0) * 100
+    return round(raw * (0.5 if macro_mode else 1.0))
+
+
+def format_chat_command(
+    cmd_type: str,
+    cmd_map: Optional[dict[str, str]] = None,
+) -> str:
+    mapping = cmd_map if cmd_map is not None else CHAT_COMMAND_MAP
+    mapped = (mapping.get(cmd_type) or "").strip()
+    if not mapped:
+        return ""
+    return mapped if mapped.startswith("!") else f"!{mapped}"
+
+
+def rank_commands(
+    now_ms: Optional[int] = None,
+    *,
+    macro_mode: bool = False,
+    cmd_map: Optional[dict[str, str]] = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    slot = growth_slot(now_ms)
+    mapping = cmd_map if cmd_map is not None else _load_effective_command_map()
+    ranked: list[dict[str, Any]] = []
+    for cmd_type, label in CONTENT_COMMANDS:
+        chat_cmd = format_chat_command(cmd_type, mapping)
+        if not chat_cmd:
+            continue
+        value = rot_gain(cmd_type, slot, macro_mode=macro_mode)
+        ranked.append(
+            {
+                "type": cmd_type,
+                "label": label,
+                "chat_cmd": chat_cmd,
+                "value": value,
+                "rating": get_rating(value),
+            }
+        )
+    ranked.sort(key=lambda c: c["value"], reverse=True)
+    return slot, ranked
+
+
+def get_best_command(
+    now_ms: Optional[int] = None,
+    *,
+    macro_mode: bool = False,
+    cmd_map: Optional[dict[str, str]] = None,
+) -> tuple[int, dict[str, Any]]:
+    slot, ranked = rank_commands(now_ms, macro_mode=macro_mode, cmd_map=cmd_map)
+    if not ranked:
+        raise BotError(
+            "CHAT_COMMAND_MAP has no enabled commands. "
+            "Map at least one command to a '!' prefix."
+        )
+    return slot, ranked[0]
+
+
+def format_slot_time_left(now_ms: Optional[int] = None) -> str:
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    left_ms = GROWTH_ROTATE_MS - (now_ms % GROWTH_ROTATE_MS)
+    left_min = max(0, (left_ms + 59_999) // 60_000)
+    hrs, mins = divmod(left_min, 60)
+    if hrs and mins:
+        return f"{hrs}h {mins}m"
+    if hrs:
+        return f"{hrs}h"
+    return f"{mins}m"
 
 
 class BotError(RuntimeError):
@@ -220,7 +457,6 @@ def extract_ytcfg(html: str) -> dict[str, str]:
         match = re.search(rf'"{key}"\s*:\s*"([^"]+)"', html)
         if match:
             out[key] = match.group(1)
-    # visitorData often nested differently
     if "VISITOR_DATA" not in out:
         match = re.search(r'"visitorData"\s*:\s*"([^"]+)"', html)
         if match:
@@ -367,7 +603,6 @@ def extract_live_chat_continuation(html: str) -> Optional[str]:
     initial = extract_json_assignment(html, "ytInitialData")
     if initial:
         blob = json.dumps(initial)
-        # conversationBar liveChatRenderer continuations
         match = re.search(
             r'"liveChatRenderer"[\s\S]{0,2000}?"reloadContinuationData"\s*:\s*\{\s*"continuation"\s*:\s*"([^"]+)"',
             blob,
@@ -391,6 +626,11 @@ def extract_live_chat_continuation(html: str) -> Optional[str]:
 def parse_command_list(raw: str) -> list[str]:
     commands = [part.strip() for part in raw.split(",")]
     return [command for command in commands if command]
+
+
+def is_auto_command_request(raw: str) -> bool:
+    stripped = raw.strip().lower()
+    return (not stripped) or (stripped in AUTO_COMMAND_KEYWORDS)
 
 
 def gh_notice(title: str, message: str) -> None:
@@ -549,7 +789,6 @@ class YouTubeMacro:
         if not channel_id and channel:
             channel_id = self.resolve_channel_id(channel)
         if not channel_id:
-            # oEmbed → handle
             try:
                 oembed = http_json(
                     "GET",
@@ -614,13 +853,29 @@ class YouTubeMacro:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Send a YouTube live chat command on an interval using "
-            "InnerTube + browser cookies (phone-friendly)."
+            "Send the best TNStats Web Grind command (or a fixed --command) "
+            "to YouTube live chat using InnerTube + browser cookies."
         )
     )
     parser.add_argument("--video", default=os.getenv("YOUTUBE_VIDEO", ""))
     parser.add_argument("--channel", default=os.getenv("YOUTUBE_CHANNEL", ""))
-    parser.add_argument("--command", default=os.getenv("COMMAND", ""))
+    parser.add_argument(
+        "--command",
+        default=os.getenv("COMMAND", ""),
+        help="Manual override command(s), comma-separated. Empty, 'auto', or 'best' enables auto-best.",
+    )
+    parser.add_argument(
+        "--auto-best",
+        action="store_true",
+        default=os.getenv("AUTO_BEST", "").lower() in {"1", "true", "yes"},
+        help="Auto-select the highest-value command each 5h slot.",
+    )
+    parser.add_argument(
+        "--macro-mode",
+        action="store_true",
+        default=os.getenv("MACRO_MODE", "").lower() in {"1", "true", "yes"},
+        help="Display Macro Mode (50%%) growth values when ranking commands.",
+    )
     parser.add_argument(
         "--interval-seconds",
         type=float,
@@ -648,15 +903,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def validate(args: argparse.Namespace) -> None:
-    commands = parse_command_list(args.command)
-    if not commands:
-        raise SystemExit("Missing --command / COMMAND")
     if not args.video and not args.channel:
         raise SystemExit("Provide --video and/or --channel")
     if args.interval_seconds < 1:
         raise SystemExit("interval-seconds must be >= 1")
     if args.duration_minutes <= 0 and args.count <= 0:
         raise SystemExit("Set a positive duration-minutes and/or count")
+    if args.auto_best or is_auto_command_request(args.command):
+        get_best_command(macro_mode=args.macro_mode)
     if not args.dry_run:
         if not args.cookies:
             gh_error(
@@ -674,26 +928,31 @@ def validate(args: argparse.Namespace) -> None:
 
 def run(args: argparse.Namespace) -> int:
     validate(args)
-    commands = parse_command_list(args.command)
+    use_auto_best = args.auto_best or is_auto_command_request(args.command)
+    manual_commands = [] if use_auto_best else parse_command_list(args.command)
+    cmd_map = _load_effective_command_map() if use_auto_best else None
     interval = args.interval_seconds
     duration_sec = max(0.0, args.duration_minutes) * 60.0
-    # Wall-clock budget: retries count toward the same duration.
     started_at = time.monotonic()
     end_at = started_at + duration_sec if duration_sec > 0 else None
     max_count = args.count if args.count > 0 else None
-    # Backoff between failed API attempts (capped); does not reset duration.
     retry_delay = max(5.0, min(interval, 30.0))
 
     print(
         f"video={args.video or '(auto)'} channel={args.channel or '(none)'} "
         f"interval={interval}s duration={args.duration_minutes}m "
-        f"count={max_count or 'unlimited'} dry_run={args.dry_run}",
+        f"count={max_count or 'unlimited'} dry_run={args.dry_run} "
+        f"auto_best={use_auto_best} macro_mode={args.macro_mode}",
         flush=True,
     )
-    if len(commands) == 1:
-        print(f"Command: {commands[0]!r}", flush=True)
-    else:
-        print(f"Commands ({len(commands)}): {commands!r}", flush=True)
+    if not use_auto_best:
+        if len(manual_commands) == 1:
+            print(f"Manual command: {manual_commands[0]!r}", flush=True)
+        else:
+            print(
+                f"Manual commands ({len(manual_commands)}): {manual_commands!r}",
+                flush=True,
+            )
     if end_at is not None:
         print(
             f"Will keep retrying API errors until {args.duration_minutes}m "
@@ -705,6 +964,7 @@ def run(args: argparse.Namespace) -> int:
     video_id = extract_video_id(args.video) or "dry-run-video"
     channel_id = "dry-run-channel"
     resolved = False
+    last_slot: Optional[int] = None
 
     def time_left() -> Optional[float]:
         if end_at is None:
@@ -716,7 +976,6 @@ def run(args: argparse.Namespace) -> int:
         return left is not None and left <= 0
 
     def sleep_budget(seconds: float) -> bool:
-        """Sleep up to seconds or until duration ends. True if time remains."""
         if duration_exhausted():
             return False
         left = time_left()
@@ -724,6 +983,26 @@ def run(args: argparse.Namespace) -> int:
         if wait > 0:
             time.sleep(wait)
         return not duration_exhausted()
+
+    def pick_next_command(sent_idx: int) -> str:
+        nonlocal last_slot
+        if not use_auto_best:
+            return manual_commands[sent_idx % len(manual_commands)]
+        now_ms = int(time.time() * 1000)
+        slot, best = get_best_command(
+            now_ms, macro_mode=args.macro_mode, cmd_map=cmd_map
+        )
+        if slot != last_slot:
+            last_slot = slot
+            summary = (
+                f"[Rotation slot {slot}] Best: {best['label']} "
+                f"(+{best['value']:,}) [{best['rating']}] -> {best['chat_cmd']} "
+                f"(next change in {format_slot_time_left(now_ms)})"
+            )
+            print(summary, flush=True)
+            if os.getenv("GITHUB_ACTIONS") == "true":
+                gh_notice("Best Command", summary)
+        return best["chat_cmd"]
 
     sent = 0
     errors = 0
@@ -735,7 +1014,7 @@ def run(args: argparse.Namespace) -> int:
             if max_count is not None and sent >= max_count:
                 print("Send count reached; stopping", flush=True)
                 break
-            command = commands[sent % len(commands)]
+            command = pick_next_command(sent)
 
             if args.dry_run:
                 print(
@@ -794,7 +1073,6 @@ def run(args: argparse.Namespace) -> int:
                 )
                 if exc.body:
                     print(exc.body[:500], flush=True)
-                # Re-resolve next time in case stream/chat id changed.
                 resolved = False
                 if duration_exhausted():
                     print(
@@ -819,8 +1097,6 @@ def run(args: argparse.Namespace) -> int:
         f"elapsed: {elapsed:.0f}s",
         flush=True,
     )
-    # Exit 0 if we used the duration (even with errors); non-zero only if
-    # we never sent anything and duration was unlimited/count mode.
     if sent == 0 and max_count is not None and errors > 0 and end_at is None:
         return 1
     return 0
