@@ -14,9 +14,15 @@ on:
         type: string
         default: ""
       command:
-        description: "Chat message or commands to send (comma-separated)"
-        required: true
+        description: "Use 'auto' (or leave blank) for best 5h command, or enter manual command(s) comma-separated"
+        required: false
         type: string
+        default: "auto"
+      macro_mode:
+        description: "Use Macro Mode (50% growth values) when ranking commands"
+        required: false
+        type: boolean
+        default: false
       interval_seconds:
         description: "Seconds between each send (min 1)"
         required: true
@@ -64,22 +70,20 @@ jobs:
           import os, sys
           video = os.environ.get("YOUTUBE_VIDEO", "").strip()
           channel = os.environ.get("YOUTUBE_CHANNEL", "").strip()
-          command = os.environ["COMMAND"].strip()
-          commands = [part.strip() for part in command.split(",") if part.strip()]
+          command = os.environ.get("COMMAND", "").strip()
           interval = float(os.environ["INTERVAL_SECONDS"])
           duration = float(os.environ["DURATION_MINUTES"])
           count = int(float(os.environ.get("SEND_COUNT") or "0"))
           if not video and not channel:
               sys.exit("Provide video and/or channel")
-          if not commands:
-              sys.exit("command is required")
           if interval < 1:
               sys.exit("interval_seconds must be >= 1")
           if duration <= 0 and count <= 0:
               sys.exit("duration_minutes or send_count must be positive")
           if duration > 360:
               sys.exit("duration_minutes cannot exceed 360")
-          print("inputs ok")
+          mode = "auto-best" if (not command or command.lower() in {"auto", "best", "!auto", "!best"}) else "manual"
+          print(f"inputs ok (mode={mode})")
           PY
 
       - name: Check YOUTUBE_COOKIES secret
@@ -106,6 +110,8 @@ jobs:
           YOUTUBE_VIDEO: ${{ inputs.video }}
           YOUTUBE_CHANNEL: ${{ inputs.channel }}
           COMMAND: ${{ inputs.command }}
+          MACRO_MODE: ${{ inputs.macro_mode }}
+          CHAT_COMMAND_MAP_JSON: ${{ vars.CHAT_COMMAND_MAP_JSON }}
           INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
           DURATION_MINUTES: ${{ inputs.duration_minutes }}
           SEND_COUNT: ${{ inputs.send_count }}
