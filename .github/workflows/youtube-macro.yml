@@ -112,7 +112,7 @@ jobs:
           COMMAND: ${{ inputs.command }}
           MACRO_MODE: ${{ inputs.macro_mode }}
           CHAT_COMMAND_MAP_JSON: ${{ vars.CHAT_COMMAND_MAP_JSON }}
-          FYSC_API_BASE: ${{ vars.FYSC_API_BASE }}
+          FYSC_API_BASE: ${{ vars.FYSC_API_BASE || 'https://texas-apiprox-fyscs1-private44.tnstats.dev' }}
           STRICT_API: ${{ vars.STRICT_API }}
           INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
           DURATION_MINUTES: ${{ inputs.duration_minutes }}
