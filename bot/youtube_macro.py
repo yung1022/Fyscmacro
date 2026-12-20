@@ -197,6 +197,7 @@ def growth_hash(cmd_type: str, slot: int) -> int:
     return h
 
 
+DEFAULT_FYSC_API_BASE = "https://texas-apiprox-fyscs1-private44.tnstats.dev"
 GRIND_PAGE_URL = "https://tnstats.dev/pages/grind"
 _cached_api_base: Optional[str] = None
 _cached_rotation: Optional[tuple[int, dict[str, Any], float]] = None
@@ -210,6 +211,9 @@ def discover_fysc_api_base(explicit_base: str = "") -> Optional[str]:
         _cached_api_base = candidate
         return candidate
     if _cached_api_base:
+        return _cached_api_base
+    if DEFAULT_FYSC_API_BASE:
+        _cached_api_base = DEFAULT_FYSC_API_BASE.rstrip("/")
         return _cached_api_base
     try:
         html = http_get_text(
@@ -227,6 +231,41 @@ def discover_fysc_api_base(explicit_base: str = "") -> Optional[str]:
             _cached_api_base = m.group(1).rstrip("/")
             return _cached_api_base
     except Exception:
+        # If the default subdomain rotated, try auto-discovering the latest one from the page
+        if not explicit_override:
+            try:
+                html = http_get_text(
+                    GRIND_PAGE_URL,
+                    headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+                )
+                m = re.search(
+                    r'window\.FYSC_API_BASE\s*=\s*["\'](https?://[^"\']+)["\']',
+                    html,
+                ) or re.search(
+                    r'FYSC_API_BASE\s*[:=]\s*["\'](https?://[^"\']+)["\']',
+                    html,
+                )
+                if m and m.group(1).rstrip("/") != base:
+                    new_base = m.group(1).rstrip("/")
+                    raw2 = http_get_text(
+                        f"{new_base}/public/grind-rotation",
+                        headers={
+                            "User-Agent": USER_AGENT,
+                            "Accept": "application/json",
+                            "Cache-Control": "no-cache",
+                        },
+                    )
+                    data2 = json.loads(raw2)
+                    if (
+                        isinstance(data2, dict)
+                        and isinstance(data2.get("h"), dict)
+                        and isinstance(data2.get("slot"), int)
+                    ):
+                        _cached_api_base = new_base
+                        _cached_rotation = (data2["slot"], data2["h"], now_mono)
+                        return data2["slot"], data2["h"]
+            except Exception:
+                pass
         return None
     return None
 
@@ -239,7 +278,7 @@ def fetch_live_rotation(
     retry_ttl_sec: float = 30.0,
 ) -> Optional[tuple[int, dict[str, Any]]]:
     """Fetch live {slot, h} from {FYSC_API_BASE}/public/grind-rotation with per-slot caching."""
-    global _cached_rotation
+    global _cached_rotation, _cached_api_base
     current_slot = growth_slot(now_ms)
     now_mono = time.monotonic()
 
@@ -251,6 +290,7 @@ def fetch_live_rotation(
         if now_mono - cached_at < retry_ttl_sec:
             return cached_slot, cached_h
 
+    explicit_override = bool((api_base or os.getenv("FYSC_API_BASE", "")).strip())
     base = discover_fysc_api_base(api_base)
     if not base:
         return None
