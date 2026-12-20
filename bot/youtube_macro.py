@@ -5,9 +5,11 @@ YouTube blocked TV device-OAuth for live-chat send and for the public Data API
 (403/400). Sending requires a logged-in browser Cookie header (works from
 phone with Kiwi Browser DevTools — no desktop required).
 
-Auto-best mode uses the exact 5-hour FNV-1a rotation formula from
-tnstats.dev/pages/grind to pick the highest-value command for the current
-slot, maps it via CHAT_COMMAND_MAP below (or CHAT_COMMAND_MAP_JSON env var),
+Auto-best mode fetches the live 5-hour rotation from TNStats's API
+({FYSC_API_BASE}/public/grind-rotation, auto-discovered from
+tnstats.dev/pages/grind if FYSC_API_BASE is unset), falls back to the legacy
+FNV-1a formula only if the API is unreachable (unless STRICT_API=1), maps the
+winner via CHAT_COMMAND_MAP below (or CHAT_COMMAND_MAP_JSON env var),
 and sends it with a "!" prefix.
 
 Designed for GitHub Actions: configure via env vars or CLI flags.
@@ -101,22 +103,22 @@ CONTENT_COMMANDS: list[tuple[str, str]] = [
 CHAT_COMMAND_MAP: dict[str, str] = {
     "ad": "!ad",
     "album": "!album",
-    "banger song": "!song",
+    "banger song": "!bangersong",
     "behind the scenes": "!bts",
     "broadcast": "!broadcast",
     "challenge video": "!challenge",
     "clip": "!clip",
-    "community post": "!post",
+    "community post": "!communitypost",
     "compilation video": "!compilation",
     "cooking video": "!cooking",
     "documentary video": "!documentary",
     "flex": "!flex",
     "gaming video": "!gaming",
-    "highlight video": "!highlights",
+    "highlight video": "!highlight",
     "insane phonk song": "!insanephonk",
     "live": "!live",
     "meme": "!meme",
-    "moai sigma video": "!moai",
+    "moai sigma video": "!moaisigma",
     "music video": "!musicvideo",
     "news video": "!news",
     "podcast": "!podcast",
@@ -195,9 +197,104 @@ def growth_hash(cmd_type: str, slot: int) -> int:
     return h
 
 
-def rot_gain(cmd_type: str, slot: int, *, macro_mode: bool = False) -> int:
+GRIND_PAGE_URL = "https://tnstats.dev/pages/grind"
+_cached_api_base: Optional[str] = None
+_cached_rotation: Optional[tuple[int, dict[str, Any], float]] = None
+
+
+def discover_fysc_api_base(explicit_base: str = "") -> Optional[str]:
+    """Return FYSC_API_BASE from arg/env, cache, or auto-discovery from tnstats.dev."""
+    global _cached_api_base
+    candidate = (explicit_base or os.getenv("FYSC_API_BASE", "")).strip().rstrip("/")
+    if candidate:
+        _cached_api_base = candidate
+        return candidate
+    if _cached_api_base:
+        return _cached_api_base
+    try:
+        html = http_get_text(
+            GRIND_PAGE_URL,
+            headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+        )
+        m = re.search(
+            r'window\.FYSC_API_BASE\s*=\s*["\'](https?://[^"\']+)["\']',
+            html,
+        ) or re.search(
+            r'FYSC_API_BASE\s*[:=]\s*["\'](https?://[^"\']+)["\']',
+            html,
+        )
+        if m:
+            _cached_api_base = m.group(1).rstrip("/")
+            return _cached_api_base
+    except Exception:
+        return None
+    return None
+
+
+def fetch_live_rotation(
+    api_base: str = "",
+    *,
+    force: bool = False,
+    now_ms: Optional[int] = None,
+    retry_ttl_sec: float = 30.0,
+) -> Optional[tuple[int, dict[str, Any]]]:
+    """Fetch live {slot, h} from {FYSC_API_BASE}/public/grind-rotation with per-slot caching."""
+    global _cached_rotation
+    current_slot = growth_slot(now_ms)
+    now_mono = time.monotonic()
+
+    if not force and _cached_rotation is not None:
+        cached_slot, cached_h, cached_at = _cached_rotation
+        if cached_slot == current_slot:
+            return cached_slot, cached_h
+        # Avoid hammering if API hasn't rolled over yet
+        if now_mono - cached_at < retry_ttl_sec:
+            return cached_slot, cached_h
+
+    base = discover_fysc_api_base(api_base)
+    if not base:
+        return None
+
+    url = f"{base}/public/grind-rotation"
+    try:
+        raw = http_get_text(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Cache-Control": "no-cache",
+            },
+        )
+        data = json.loads(raw)
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("h"), dict)
+            and isinstance(data.get("slot"), int)
+        ):
+            _cached_rotation = (data["slot"], data["h"], now_mono)
+            return data["slot"], data["h"]
+    except Exception:
+        return None
+    return None
+
+
+def rot_gain(
+    cmd_type: str,
+    slot: int,
+    *,
+    macro_mode: bool = False,
+    rot_hashes: Optional[dict[str, Any]] = None,
+) -> int:
     t = cmd_type.lower()
-    frac = (growth_hash(t, slot) % 1001) / 1000.0
+    if rot_hashes is not None:
+        raw_h = rot_hashes.get(t, 500)
+        try:
+            h_val = int(raw_h)
+        except (TypeError, ValueError):
+            h_val = 500
+    else:
+        h_val = growth_hash(t, slot)
+    frac = (h_val % 1001) / 1000.0
     lo = 150_000 if t in ROT_SPECIAL else 5_000
     hi = 450_000 if t in ROT_SPECIAL else 365_000
     raw = round((lo + (hi - lo) * frac) / 100.0) * 100
@@ -220,15 +317,36 @@ def rank_commands(
     *,
     macro_mode: bool = False,
     cmd_map: Optional[dict[str, str]] = None,
+    api_base: str = "",
+    force_fetch: bool = False,
+    strict_api: bool = False,
+    rot_hashes: Optional[dict[str, Any]] = None,
+    slot_override: Optional[int] = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    slot = growth_slot(now_ms)
+    source = "api"
+    live_h = rot_hashes
+    slot = slot_override if slot_override is not None else growth_slot(now_ms)
+
+    if live_h is None:
+        live = fetch_live_rotation(api_base, force=force_fetch, now_ms=now_ms)
+        if live is not None:
+            slot, live_h = live
+            source = "api"
+        elif strict_api:
+            raise BotError(
+                "Could not fetch live rotation from TNStats API "
+                "(/public/grind-rotation). Set FYSC_API_BASE or disable STRICT_API."
+            )
+        else:
+            source = "fallback-fnv1a"
+
     mapping = cmd_map if cmd_map is not None else _load_effective_command_map()
     ranked: list[dict[str, Any]] = []
     for cmd_type, label in CONTENT_COMMANDS:
         chat_cmd = format_chat_command(cmd_type, mapping)
         if not chat_cmd:
             continue
-        value = rot_gain(cmd_type, slot, macro_mode=macro_mode)
+        value = rot_gain(cmd_type, slot, macro_mode=macro_mode, rot_hashes=live_h)
         ranked.append(
             {
                 "type": cmd_type,
@@ -236,6 +354,7 @@ def rank_commands(
                 "chat_cmd": chat_cmd,
                 "value": value,
                 "rating": get_rating(value),
+                "source": source,
             }
         )
     ranked.sort(key=lambda c: c["value"], reverse=True)
@@ -247,8 +366,22 @@ def get_best_command(
     *,
     macro_mode: bool = False,
     cmd_map: Optional[dict[str, str]] = None,
+    api_base: str = "",
+    force_fetch: bool = False,
+    strict_api: bool = False,
+    rot_hashes: Optional[dict[str, Any]] = None,
+    slot_override: Optional[int] = None,
 ) -> tuple[int, dict[str, Any]]:
-    slot, ranked = rank_commands(now_ms, macro_mode=macro_mode, cmd_map=cmd_map)
+    slot, ranked = rank_commands(
+        now_ms,
+        macro_mode=macro_mode,
+        cmd_map=cmd_map,
+        api_base=api_base,
+        force_fetch=force_fetch,
+        strict_api=strict_api,
+        rot_hashes=rot_hashes,
+        slot_override=slot_override,
+    )
     if not ranked:
         raise BotError(
             "CHAT_COMMAND_MAP has no enabled commands. "
@@ -877,6 +1010,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Display Macro Mode (50%%) growth values when ranking commands.",
     )
     parser.add_argument(
+        "--fysc-api-base",
+        default=os.getenv("FYSC_API_BASE", ""),
+        help="Optional override for TNStats FYSC_API_BASE (auto-discovered from tnstats.dev if blank).",
+    )
+    parser.add_argument(
+        "--strict-api",
+        action="store_true",
+        default=os.getenv("STRICT_API", "").lower() in {"1", "true", "yes"},
+        help="Fail instead of falling back to legacy FNV-1a when live rotation API is unreachable.",
+    )
+    parser.add_argument(
         "--interval-seconds",
         type=float,
         default=float(os.getenv("INTERVAL_SECONDS", "60")),
@@ -910,7 +1054,7 @@ def validate(args: argparse.Namespace) -> None:
     if args.duration_minutes <= 0 and args.count <= 0:
         raise SystemExit("Set a positive duration-minutes and/or count")
     if args.auto_best or is_auto_command_request(args.command):
-        get_best_command(macro_mode=args.macro_mode)
+        get_best_command(macro_mode=args.macro_mode, api_base=args.fysc_api_base, strict_api=args.strict_api)
     if not args.dry_run:
         if not args.cookies:
             gh_error(
@@ -990,16 +1134,29 @@ def run(args: argparse.Namespace) -> int:
             return manual_commands[sent_idx % len(manual_commands)]
         now_ms = int(time.time() * 1000)
         slot, best = get_best_command(
-            now_ms, macro_mode=args.macro_mode, cmd_map=cmd_map
+            now_ms,
+            macro_mode=args.macro_mode,
+            cmd_map=cmd_map,
+            api_base=args.fysc_api_base,
+            strict_api=args.strict_api,
         )
         if slot != last_slot:
             last_slot = slot
+            src_tag = best.get("source", "api").upper()
             summary = (
-                f"[Rotation slot {slot}] Best: {best['label']} "
+                f"[Rotation slot {slot} | {src_tag}] Best: {best['label']} "
                 f"(+{best['value']:,}) [{best['rating']}] -> {best['chat_cmd']} "
                 f"(next change in {format_slot_time_left(now_ms)})"
             )
             print(summary, flush=True)
+            if best.get("source") != "api":
+                warn = (
+                    "Could not reach TNStats live rotation API; using legacy FNV-1a "
+                    "fallback which may be inaccurate."
+                )
+                print(f"Warning: {warn}", flush=True)
+                if os.getenv("GITHUB_ACTIONS") == "true":
+                    gh_notice("Rotation API Fallback", warn)
             if os.getenv("GITHUB_ACTIONS") == "true":
                 gh_notice("Best Command", summary)
         return best["chat_cmd"]
